@@ -113,6 +113,13 @@ public static class DeviceLister
                 continue;
             }
 
+            // A drive formatted whole, with no partition table, carries its filesystem or its
+            // container on the disk node itself, and has nothing beneath it to find.
+            if (!IsPartitioned(disk))
+            {
+                Consider(disk, disk, volumes);
+            }
+
             Collect(disk, disk, volumes);
         }
 
@@ -156,28 +163,45 @@ public static class DeviceLister
         return false;
     }
 
-    /// <summary>Walks a drive, adding every volume worth listing.</summary>
+    /// <summary>
+    /// Whether a drive has a partition table, so that its volumes are its partitions.
+    /// </summary>
+    /// <remarks>
+    /// Asked of the partitions rather than of the disk's own <c>fstype</c>, which is not enough:
+    /// a hybrid ISO written to a stick reports <c>iso9660</c> on the disk node and on its first
+    /// partition both, and listing the disk too would show the same filesystem twice.
+    /// </remarks>
+    private static bool IsPartitioned(JsonElement disk) =>
+        Children(disk).Any(child =>
+            string.Equals(Text(child, "type"), "part", StringComparison.Ordinal));
+
+    /// <summary>Walks a drive, adding every volume worth listing beneath it.</summary>
     private static void Collect(JsonElement node, JsonElement disk, List<BlockDevice> volumes)
     {
         foreach (JsonElement child in Children(node))
         {
-            string? fileSystem = Text(child, "fstype");
-
-            if (fileSystem is not null && ContainerFileSystems.Contains(fileSystem))
-            {
-                // The cleartext device, when the container has been opened, is lsblk's child of
-                // the container itself.
-                JsonElement? opened = Children(child).Count > 0 ? Children(child)[0] : null;
-
-                volumes.Add(Describe(child, disk, VolumeKind.Encrypted,
-                                     opened is { } inside ? Text(inside, "path") : null));
-            }
-            else if (fileSystem is not null && !UnmountableFileSystems.Contains(fileSystem))
-            {
-                volumes.Add(Describe(child, disk, VolumeKind.Filesystem, null));
-            }
-
+            Consider(child, disk, volumes);
             Collect(child, disk, volumes);
+        }
+    }
+
+    /// <summary>Adds one node to the list, if it is a volume worth listing.</summary>
+    private static void Consider(JsonElement node, JsonElement disk, List<BlockDevice> volumes)
+    {
+        string? fileSystem = Text(node, "fstype");
+
+        if (fileSystem is not null && ContainerFileSystems.Contains(fileSystem))
+        {
+            // The cleartext device, when the container has been opened, is lsblk's child of
+            // the container itself.
+            JsonElement? opened = Children(node).Count > 0 ? Children(node)[0] : null;
+
+            volumes.Add(Describe(node, disk, VolumeKind.Encrypted,
+                                 opened is { } inside ? Text(inside, "path") : null));
+        }
+        else if (fileSystem is not null && !UnmountableFileSystems.Contains(fileSystem))
+        {
+            volumes.Add(Describe(node, disk, VolumeKind.Filesystem, null));
         }
     }
 
