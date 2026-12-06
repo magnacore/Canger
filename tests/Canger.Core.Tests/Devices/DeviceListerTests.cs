@@ -7,10 +7,11 @@ namespace Canger.Core.Tests.Devices;
 /// Which drives the device list offers, and which it must never offer.
 /// </summary>
 /// <remarks>
-/// Every fixture here is real <c>lsblk</c> output rather than something written to suit the
+/// Every fixture file here is real <c>lsblk</c> output rather than something written to suit the
 /// parser — one of them captured from the machine Canger is developed on, serial numbers and
 /// UUIDs replaced. That matters because the two things this code has to get right are exactly the
-/// two that reasoning about lsblk gets wrong.
+/// two that reasoning about lsblk gets wrong. The exceptions are written inline and say so: shapes
+/// no machine here has to capture, each built from the real fixture it varies.
 /// </remarks>
 public class DeviceListerTests
 {
@@ -123,5 +124,77 @@ public class DeviceListerTests
         // A device list that fails to appear is a nuisance. One that brings the file manager down
         // while a copy is running is not.
         Assert.Empty(DeviceLister.Parse(json));
+    }
+
+    [Fact]
+    public void AStickWithNoPartitionTableIsListed()
+    {
+        // A drive formatted whole — `mkfs.btrfs /dev/sda`, with no partition table — carries its
+        // filesystem on the disk node itself and has no children at all. Looking only beneath the
+        // drive found nothing, and the device list said no removable drive was attached while the
+        // desktop's file manager showed it. Captured from the machine where that happened.
+        IReadOnlyList<BlockDevice> volumes = Parse("unpartitioned-usb-stick.json");
+
+        BlockDevice stick = Assert.Single(volumes);
+
+        Assert.Equal("/dev/sda", stick.Path);
+        Assert.Equal("/dev/sda", stick.DiskPath);
+        Assert.Equal(VolumeKind.Filesystem, stick.Kind);
+        Assert.Equal("btrfs", stick.FileSystem);
+        Assert.Equal("Transfer", stick.Label);
+        Assert.Equal(62_176_362_496, stick.SizeBytes);
+        Assert.Equal("SanDisk Ultra", stick.DiskName);
+        Assert.False(stick.IsMounted);
+    }
+
+    [Fact]
+    public void AnEncryptedDriveWithNoPartitionTableIsListed()
+    {
+        // `cryptsetup luksFormat /dev/sdb`, without partitioning first. The same shape as the
+        // stick above with a container where the filesystem was. Written by hand from the shape
+        // of the captured encrypted drive, with the container moved up onto the disk.
+        const string json = """
+            { "blockdevices": [
+              { "name": "sdb", "path": "/dev/sdb", "type": "disk", "size": 1000,
+                "fstype": "crypto_LUKS", "uuid": "00000000-0000-4000-8000-0000000000aa",
+                "mountpoint": null, "hotplug": true, "tran": "usb", "ro": false,
+                "children": [
+                  { "name": "luks-x", "path": "/dev/mapper/luks-x", "type": "crypt",
+                    "size": 990, "fstype": "ext4", "label": "VAULT",
+                    "mountpoint": "/media/user/VAULT", "hotplug": false, "tran": null,
+                    "ro": false } ] } ] }
+            """;
+
+        IReadOnlyList<BlockDevice> volumes = DeviceLister.Parse(json);
+
+        BlockDevice container = Assert.Single(volumes, v => v.Kind == VolumeKind.Encrypted);
+        BlockDevice inside = Assert.Single(volumes, v => v.Kind == VolumeKind.Filesystem);
+
+        Assert.Equal("/dev/sdb", container.Path);
+        Assert.Equal("/dev/mapper/luks-x", container.ClearTextPath);
+        Assert.Equal("/media/user/VAULT", inside.MountPoint);
+        Assert.All(volumes, v => Assert.Equal("/dev/sdb", v.DiskPath));
+    }
+
+    [Fact]
+    public void APartitionedDriveIsNotAlsoListedAsAWhole()
+    {
+        // A hybrid ISO written to a stick reports iso9660 on the disk node as well as on its
+        // first partition. The partition table is what the system uses, so the partitions are
+        // the volumes; offering the disk as well would list the same filesystem twice.
+        const string json = """
+            { "blockdevices": [
+              { "name": "sdc", "path": "/dev/sdc", "type": "disk", "size": 4000,
+                "fstype": "iso9660", "label": "Debian", "mountpoint": null,
+                "hotplug": true, "tran": "usb", "ro": false,
+                "children": [
+                  { "name": "sdc1", "path": "/dev/sdc1", "type": "part", "size": 3000,
+                    "fstype": "iso9660", "label": "Debian", "mountpoint": null, "ro": false },
+                  { "name": "sdc2", "path": "/dev/sdc2", "type": "part", "size": 10,
+                    "fstype": "vfat", "label": "EFI", "mountpoint": null, "ro": false } ] } ] }
+            """;
+
+        Assert.Equal(["/dev/sdc1", "/dev/sdc2"],
+                     DeviceLister.Parse(json).Select(v => v.Path).ToArray());
     }
 }

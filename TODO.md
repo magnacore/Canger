@@ -6856,6 +6856,30 @@ there only because `CopyJob` builds it into its own description. So an archive g
 and the name, and the percentage, bytes and remaining time are in the task view. Left as it is
 rather than changed unasked, since altering `Describe` would change what a copy shows too.
 
+## A stick with no partition table was not listed — 2026-12-06
+
+`<F9>` said "No removable drives attached." with a SanDisk stick plugged in and Thunar showing it
+as "Transfer". The suspicion was that only encrypted drives were found. The real cause was
+different: the stick has **no partition table**. It was formatted whole, so btrfs sits on `sda`
+itself and `sda` has no children. `DeviceLister` checked that the drive was removable and then
+looked only *beneath* it, so it never looked at the drive itself. The WD drive this feature was
+written against has a partition with LUKS inside it, which is why encrypted drives seemed to
+work. A LUKS container written onto a whole disk would have been missed in exactly the same way.
+
+The fix checks the disk node as a volume too, **but only when it has no partitions**. A hybrid
+ISO written to a stick reports `iso9660` on the disk node and on its first partition, and
+listing both would show one filesystem twice. Safe removal needed no change. It unmounts every
+mounted volume whose `DiskPath` is the drive and then powers off `DiskPath`, and that is still
+right when the two paths are the same.
+
+The new fixture, `unpartitioned-usb-stick.json`, is real output from the machine where this
+happened (UUIDs replaced), and it includes the internal NVMe. The other two cases are written by
+hand from the captured shapes. Controls: putting back the old behaviour (not checking the disk
+node) fails the two whole-disk tests; checking the disk even when it has partitions fails the
+hybrid-ISO test. Both mutations compiled. In a pty, the published binary showed the empty list
+from the report, and the branch showed `Transfer  62.2 G  btrfs  not mounted  (SanDisk Ultra)`
+without the NVMe.
+
 ## What is left
 
 Nothing from ranger. Possible directions from here:

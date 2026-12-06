@@ -419,6 +419,9 @@ unlocking it first if it is encrypted, and then goes there. The list re-reads it
 seconds while it is open, so a drive plugged in appears on its own. Its keys are bound with
 `dmap`, the same way the task view's are bound with `tmap`.
 
+A drive formatted whole, with no partition table (`mkfs.btrfs /dev/sdX`, or a LUKS container
+on the bare disk), is listed like any other. Its one volume is the disk itself.
+
 **`e` is safely remove**: unmount every filesystem on the drive, lock every encrypted container on
 it, then power the drive off. The steps are joined with `&&`, so it stops at the first one that
 fails — a filesystem that will not unmount means the power is never cut.
