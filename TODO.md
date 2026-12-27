@@ -1,5 +1,52 @@
 # Canger — port status
 
+## A slow disk does not freeze the interface
+
+Reported: after mounting a 4 TB USB disk (LUKS, ext4), Canger and ranger freeze for up to a
+minute. Thunar does not.
+
+**Cause.** After every read-write mount the kernel's `ext4lazyinit` scans the disk's free-space
+maps. Recorded during a real freeze, it kept the disk fully busy for 175 s, and reads that take
+about 6 ms took 45 to 147 ms. Canger made its reads on the thread that draws and handles keys, so
+every one of them held up the interface. By time spent waiting: looking for `.git` in each
+subfolder 46%, listing and counting 32%, details of entries 20%.
+
+An earlier explanation, based on tests with the disk mounted read-only, was wrong: that mount
+skips the scan.
+
+**What changed.**
+
+- `BackgroundReader` reads folders and entry counts on threads of its own. A frame waits at most
+  30 ms for them and entering a folder at most 100 ms, so on a fast disk nothing looks different.
+  Reads the last frame had no use for are abandoned. Counts and repository searches wait while a
+  listing is being read.
+- `DirectoryNode` separates reading (`Read`, any thread) from replacing the listing (`Adopt`, the
+  interface's thread). The folder's modification time is now taken *before* it is read, so a
+  change made during the read is noticed.
+- `Tab.Enter` takes the entry to select, because the listing may arrive later. Moves are ignored
+  until it does.
+- `VcsService` searches for repositories on its own thread, and only visible rows are asked about.
+- `preview_directories false` was ignored, and `vcs_aware` was read only at startup, so `:set` and
+  `setlocal` did nothing. Both fixed.
+
+**Measured** with `tools/latency.py`, where every first read costs 80 ms:
+
+| | 0.9.9 | now |
+|---|---|---|
+| start until listed | 19.2 s | 3.4 s |
+| each `j` | 9.5 s | about 45 ms |
+| slow reads on the interface's thread | 709 | 0 |
+
+Entering a folder not read before takes as long as the disk needs (3.4 s here), with the keys
+working meanwhile.
+
+**Controls.** Nineteen mutations, all caught, one of them by hanging the run. Two tests were too weak at
+first and were rewritten. The checks for both settings, and for keys during a load, were also run
+on screen against 0.9.9, where they fail.
+
+**Left as it was.** Reloading on purpose (`R`, `:reload_cwd`) and commands that act on a
+repository still wait for the disk. Not yet tried on the disk that was reported.
+
 ## The screen settles itself after another program has had the terminal
 
 Reported with a screenshot: opening a `.verso` file left the interface drawn a row out of place,

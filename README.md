@@ -129,6 +129,13 @@ Twelve things go deliberately beyond ranger:
   session. Ranger breaks the same way and leaves you to press `<C-l>`; for ten seconds after a
   program hands the terminal back, Canger writes its frames in full and looks often enough to
   repair the screen without anything being typed.
+- **A slow disk does not freeze it.** Ranger reads folders on the thread that handles keys, so a
+  disk that is slow to answer stops everything. A large ext4 disk is slow for the first minutes
+  after mounting, while the kernel scans its free-space maps, and that could freeze either program
+  for the better part of a minute. Canger reads folders, entry counts and repositories in the
+  background: a folder not read yet shows `...`, keys keep working, and folders the cursor has
+  passed over are not read at all. On a fast disk nothing looks different. Reloading a folder with
+  `R` still waits for the disk.
 
 Releases carry a `.deb`, an AppImage and two tarballs:
 <https://github.com/magnacore/Canger/releases>. There is no apt repository, so the `.deb` is
