@@ -45,7 +45,8 @@ first and were rewritten. The checks for both settings, and for keys during a lo
 on screen against 0.9.9, where they fail.
 
 **Left as it was.** Reloading on purpose (`R`, `:reload_cwd`) and commands that act on a
-repository still wait for the disk. Not yet tried on the disk that was reported.
+repository still wait for the disk. Tried by the user on the reported disk, within three minutes of
+plugging it in: no freeze.
 
 ## The screen settles itself after another program has had the terminal
 
