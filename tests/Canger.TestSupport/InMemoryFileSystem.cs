@@ -34,6 +34,12 @@ public sealed class InMemoryFileSystem : IFileSystem
     /// <summary>Total bytes reported by <see cref="GetDiskUsage"/>.</summary>
     public long TotalBytes { get; set; } = 1000L * 1024 * 1024 * 1024;
 
+    /// <summary>
+    /// Called with the path before a directory is listed or counted, on whichever thread does it.
+    /// </summary>
+    /// <remarks>Blocking in here is what a slow disk looks like to everything above.</remarks>
+    public Action<string>? BeforeRead { get; set; }
+
     /// <summary>How many times a directory has been listed, to detect redundant scans.</summary>
     public int ListCount { get; private set; }
 
@@ -152,6 +158,7 @@ public sealed class InMemoryFileSystem : IFileSystem
         string path, CancellationToken cancellationToken = default)
     {
         path = Normalize(path);
+        BeforeRead?.Invoke(path);
         ListCount++;
 
         // A link to a directory lists what it points at, because `opendir(3)` follows links.
@@ -224,6 +231,7 @@ public sealed class InMemoryFileSystem : IFileSystem
     /// <inheritdoc />
     public int? CountEntries(string path)
     {
+        BeforeRead?.Invoke(Normalize(path));
         CountEntriesCount++;
 
         // Following links here for the same reason ListDirectory does: counting a linked folder

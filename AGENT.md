@@ -70,9 +70,9 @@ The port is complete; the work now is defect-driven. These apply to every fix, n
   setter, context key, filter or invalidation hook that exists, compiles, is tested, and has no
   caller. After adding anything that reads state, look for what writes it.
 
-## Two skills carry the methods
+## Three skills carry the methods
 
-Both are in `Canger/.claude/skills/`, and both exist because the method was re-derived from
+They are in `Canger/.claude/skills/`, and they exist because the method was re-derived from
 scratch more than once.
 
 - **`pty-verify`** — driving Canger in a real terminal and reading the screen back, for anything
@@ -81,3 +81,5 @@ scratch more than once.
 - **`ranger-parity-check`** — settling "does Canger match ranger here?" by running ranger's own
   Python and Canger's C# over the same input and diffing, rather than reading the source (which
   misleads) or driving ranger's UI (which fails).
+- **`slow-disk`** — what Canger does on a slow disk, measured on a simulated one with
+  `Canger/tools/latency.py`. Nothing reached from drawing or from a key may read a disk directly.

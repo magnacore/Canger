@@ -36,6 +36,13 @@ public sealed class MillerView(IColorScheme colorScheme)
     /// </remarks>
     public string DrawBorders { get; set; } = "none";
 
+    /// <summary>Whether a selected directory's contents are shown on the right.</summary>
+    /// <remarks>The <c>preview_directories</c> setting.</remarks>
+    public bool PreviewDirectories { get; set; } = true;
+
+    /// <summary>The column showing the current directory, once a frame has been drawn.</summary>
+    public BrowserColumn? MainColumn { get; private set; }
+
     /// <summary>Whether to leave a column of padding on the right when there is no preview.</summary>
     public bool PaddingRight { get; set; } = true;
 
@@ -186,6 +193,7 @@ public sealed class MillerView(IColorScheme colorScheme)
         // The last region is the preview; the one before it shows the current directory, and the
         // rest walk back up the path. A shallow path leaves the leading columns empty.
         int mainIndex = regions.Count - 2;
+        MainColumn = _columns[mainIndex];
 
         for (int i = 0; i < regions.Count; i++)
         {
@@ -217,7 +225,18 @@ public sealed class MillerView(IColorScheme colorScheme)
             // `gui/widgets/browsercolumn.py:188`); it costs one statx of the directory itself and
             // is what makes a file created by a forked `cp`, or moved in from another pane, appear
             // without the user having to ask.
+            //
+            // On a slow disk it only *asks* for the scan. The column says "..." until a later
+            // frame finds it done, and the tab then puts its cursor where it belongs.
+            if (depthFromMain > 0 && directory is not null && !PreviewDirectories)
+            {
+                // Not even read. Ranger's rule too (`gui/widgets/browsercolumn.py:255`).
+                column.Directory = null;
+                continue;
+            }
+
             directory?.LoadIfOutdated();
+            tab.Settle();
 
             // The rightmost column previews whatever is selected. A directory is shown as a
             // listing by the column itself; anything else goes to the preview provider.

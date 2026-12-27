@@ -94,6 +94,8 @@ public sealed class Tab
     {
         get
         {
+            Arrive();
+
             if (Current is { } directory && _cursorRevision != directory.Revision)
             {
                 _cursorRevision = directory.Revision;
@@ -143,7 +145,7 @@ public sealed class Tab
     /// <summary>Whether leaving a directory clears the filter set on it.</summary>
     /// <remarks>
     /// The <c>clear_filters_on_dir_change</c> setting, kept here rather than read from the
-    /// settings because <see cref="Enter"/> is reached from a dozen places and none of them
+    /// settings because <c>Enter</c> is reached from a dozen places and none of them
     /// should have to remember to ask.
     ///
     /// Only the scout filter, as in ranger: the filter *stack* is built deliberately, one
@@ -182,15 +184,36 @@ public sealed class Tab
     /// <param name="recordHistory">Whether to remember the move, so it can be stepped back.</param>
     /// <param name="cancellationToken">Abandons the scan.</param>
     /// <returns><see langword="true"/> when the tab moved.</returns>
+    /// <remarks>
+    /// The tab moves at once. The listing may still be on its way, when the cache reads through a
+    /// <see cref="DirectoryCache.Reader"/> and the disk is slow; until it comes nothing is
+    /// selected, and then the cursor goes where it would have gone.
+    /// </remarks>
     public bool Enter(string path, bool recordHistory = true,
+                      CancellationToken cancellationToken = default) =>
+        Enter(path, select: null, recordHistory, cancellationToken);
+
+    /// <summary>Moves the tab to a directory and puts the cursor on one of its entries.</summary>
+    /// <param name="path">Where to go.</param>
+    /// <param name="select">The entry's path, or <see langword="null"/> to leave the cursor be.</param>
+    /// <param name="recordHistory">Whether to remember the move, so it can be stepped back.</param>
+    /// <param name="cancellationToken">Abandons the scan.</param>
+    /// <returns><see langword="true"/> when the tab moved.</returns>
+    /// <remarks>
+    /// Said on the way in rather than looked up afterwards, because afterwards the listing may
+    /// not be there to look in yet.
+    /// </remarks>
+    public bool Enter(string path, string? select, bool recordHistory = true,
                       CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
 
+        _cache.Reader?.BeginEntry();
+
         // Expanded here rather than in each command that supplies a path, which is where ranger
         // does it (core/tab.py:25). A path that is already absolute passes through unchanged.
         string target = FileSystem.UserPath.Expand(path);
-        string? selectAfterwards = null;
+        string? selectAfterwards = select;
         string? previous = Current?.Path;
 
         // Being given a file rather than a directory means "go there and put the cursor on it",
@@ -225,18 +248,15 @@ public sealed class Tab
         Current = directory;
         Pathway = _cache.PathwayTo(target);
 
-        // The directory may be shared with another tab, so its cursor is set from this tab's
-        // remembered position rather than the other way round.
-        if (selectAfterwards is not null)
-        {
-            FsNode? node = directory.Entries.FirstOrDefault(
-                e => string.Equals(e.Path, selectAfterwards, StringComparison.Ordinal));
-            directory.Cursor.MoveToNode(node, directory.Entries);
-        }
-
-        directory.Cursor.Reconcile(directory.Entries);
-        _cursor.CopyFrom(directory.Cursor);
+        // Let go of before anything else can look. Until the listing arrives this would still be
+        // the entry selected in the directory just left, and a command run in the meantime — a
+        // delete, say — would act on a file that is not even on the screen.
+        _cursor.MoveTo(0, []);
         _cursorRevision = directory.Revision;
+        _selectOnArrival = selectAfterwards;
+        _arriving = true;
+
+        Arrive();
 
         // Each column highlights the child the tab came through, which is what makes the
         // breadcrumb columns line up with the current path.
@@ -263,13 +283,59 @@ public sealed class Tab
         string child = Path;
         string parent = System.IO.Path.GetDirectoryName(child) ?? "/";
 
-        Enter(parent, recordHistory: true, cancellationToken);
+        return Enter(parent, select: child, recordHistory: true, cancellationToken);
+    }
 
-        FsNode? node = Current.Entries.FirstOrDefault(
-            e => string.Equals(e.Path, child, StringComparison.Ordinal));
-        MoveCursorTo(node);
+    /// <summary>Whether the tab has moved somewhere whose listing it has not seen yet.</summary>
+    private bool _arriving;
 
-        return true;
+    /// <summary>The entry to put the cursor on when that listing comes.</summary>
+    private string? _selectOnArrival;
+
+    /// <summary>Whether a breadcrumb column was not there to be pointed at its child.</summary>
+    private bool _pathwayUnaligned;
+
+    /// <summary>
+    /// Finishes whatever entering a directory had to leave until its listing arrived.
+    /// </summary>
+    /// <remarks>
+    /// Nothing at all in the ordinary case, where the listing was there from the start. Called
+    /// when a frame begins and again after each column has been loaded, so a listing arriving in
+    /// the middle of a frame is drawn with its cursor in the right place.
+    /// </remarks>
+    public void Settle()
+    {
+        Arrive();
+
+        if (_pathwayUnaligned)
+        {
+            AlignPathwayCursors();
+        }
+    }
+
+    /// <summary>Puts the cursor in place, once there is a listing to put it in.</summary>
+    private void Arrive()
+    {
+        if (!_arriving || !Current.IsLoaded)
+        {
+            return;
+        }
+
+        _arriving = false;
+
+        // The directory may be shared with another tab, so its cursor is set from this tab's
+        // remembered position rather than the other way round.
+        if (_selectOnArrival is { } wanted)
+        {
+            _selectOnArrival = null;
+
+            FsNode? node = Current.Entries.FirstOrDefault(
+                e => string.Equals(e.Path, wanted, StringComparison.Ordinal));
+            Current.Cursor.MoveToNode(node, Current.Entries);
+        }
+
+        Current.Cursor.Reconcile(Current.Entries);
+        AdoptCursor();
     }
 
     /// <summary>
@@ -340,6 +406,15 @@ public sealed class Tab
     /// <param name="index">The index to move to.</param>
     public void MoveCursor(int index)
     {
+        Arrive();
+
+        // Nothing to move over yet, and moving in an empty listing means going to its first row —
+        // which would forget the row this directory was left on.
+        if (_arriving)
+        {
+            return;
+        }
+
         Current.Cursor.MoveTo(index, Current.Entries);
         AdoptCursor();
     }
@@ -348,6 +423,14 @@ public sealed class Tab
     /// <param name="node">The entry to move to.</param>
     public void MoveCursorTo(FsNode? node)
     {
+        Arrive();
+
+        if (_arriving)
+        {
+            _selectOnArrival = node?.Path ?? _selectOnArrival;
+            return;
+        }
+
         Current.Cursor.MoveToNode(node, Current.Entries);
         AdoptCursor();
     }
@@ -358,15 +441,23 @@ public sealed class Tab
     /// </summary>
     public void Activate()
     {
-        Current.Cursor.CopyFrom(_cursor);
-        Current.Cursor.Reconcile(Current.Entries);
-        AdoptCursor();
+        Arrive();
+
+        if (!_arriving)
+        {
+            Current.Cursor.CopyFrom(_cursor);
+            Current.Cursor.Reconcile(Current.Entries);
+            AdoptCursor();
+        }
+
         AlignPathwayCursors();
     }
 
     /// <summary>Points each breadcrumb column at the child the tab descended through.</summary>
     private void AlignPathwayCursors()
     {
+        _pathwayUnaligned = false;
+
         for (int i = 0; i < Pathway.Count - 1; i++)
         {
             DirectoryNode parent = Pathway[i];
@@ -374,7 +465,13 @@ public sealed class Tab
 
             if (!parent.IsLoaded)
             {
-                parent.Load();
+                parent.LoadIfOutdated();
+            }
+
+            if (!parent.IsLoaded)
+            {
+                _pathwayUnaligned = true;
+                continue;
             }
 
             FsNode? node = parent.Entries.FirstOrDefault(

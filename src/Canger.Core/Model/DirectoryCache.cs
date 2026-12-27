@@ -35,6 +35,16 @@ public sealed class DirectoryCache(IFileSystem fileSystem)
     /// </remarks>
     public bool Frozen { get; set; }
 
+    /// <summary>
+    /// Reads listings and counts away from the interface, or <see langword="null"/> to read them
+    /// on the spot.
+    /// </summary>
+    /// <remarks>
+    /// Set by the browser, which has an interface to keep responsive. <c>--list</c> has none and
+    /// wants its answer before it goes on, so it leaves this alone.
+    /// </remarks>
+    public BackgroundReader? Reader { get; set; }
+
     private readonly IFileSystem _fileSystem =
         fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
 
@@ -158,13 +168,16 @@ public sealed class DirectoryCache(IFileSystem fileSystem)
     /// </summary>
     /// <param name="path">Absolute path.</param>
     /// <param name="cancellationToken">Abandons the scan.</param>
-    /// <returns>The loaded directory.</returns>
+    /// <returns>
+    /// The directory. Loaded, unless there is a <see cref="Reader"/> and the disk was too slow
+    /// for it; then the scan is under way and <see cref="DirectoryNode.IsLoaded"/> is false.
+    /// </returns>
     public DirectoryNode GetLoaded(string path, CancellationToken cancellationToken = default)
     {
         DirectoryNode directory = Get(path);
         if (!directory.IsLoaded)
         {
-            directory.Load(cancellationToken);
+            directory.LoadIfOutdated(cancellationToken);
         }
 
         return directory;

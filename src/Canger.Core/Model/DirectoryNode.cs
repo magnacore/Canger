@@ -209,7 +209,8 @@ public sealed class DirectoryNode : FsNode
     /// <remarks>
     /// One shallow directory read, cached, and only for what is actually on screen — which is
     /// what <c>automatically_count_files</c> asks for. It does not descend, so the cost does not
-    /// grow with the size of the tree beneath.
+    /// grow with the size of the tree beneath. Null as well while a slow disk is still being
+    /// read; the row is drawn again when the answer comes.
     /// </remarks>
     public int? EnsureCounted()
     {
@@ -218,19 +219,48 @@ public sealed class DirectoryNode : FsNode
             return IsLoaded ? _entries.Count : _shallowCount;
         }
 
-        _counted = true;
+        if (_cache?.Reader is not { } reader)
+        {
+            _counted = true;
+            _shallowCount = CountOrNull(_fileSystem, Path);
+            return _shallowCount;
+        }
 
+        if (_pendingCount is null or { IsAbandoned: true })
+        {
+            // Copied out of the node, because the lambda runs on another thread.
+            IFileSystem fileSystem = _fileSystem;
+            string path = Path;
+            _pendingCount = reader.Start(ReadLane.Detail, _ => CountOrNull(fileSystem, path));
+        }
+
+        if (!reader.Await(_pendingCount))
+        {
+            return null;
+        }
+
+        _counted = true;
+        _shallowCount = _pendingCount.Result;
+        _pendingCount = null;
+
+        return _shallowCount;
+    }
+
+    /// <summary>A count on its way from another thread, when one is.</summary>
+    private BackgroundRead<int?>? _pendingCount;
+
+    /// <summary>Counts a directory's entries, or gives null when it cannot be read.</summary>
+    private static int? CountOrNull(IFileSystem fileSystem, string path)
+    {
         try
         {
-            _shallowCount = _fileSystem.CountEntries(Path);
+            return fileSystem.CountEntries(path);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // Unreadable, which the listing shows as a placeholder rather than as a count.
-            _shallowCount = null;
+            return null;
         }
-
-        return _shallowCount;
     }
 
     /// <summary>
@@ -253,29 +283,17 @@ public sealed class DirectoryNode : FsNode
     /// it. It does not try to work out whether the size really changed, because knowing that costs
     /// exactly as much as re-measuring.
     /// </remarks>
-    private void UpdateCumulativeSizeAfterReload(bool reloading, CancellationToken cancellationToken)
+    private void UpdateCumulativeSizeAfterReload(bool reloading, long? measured)
     {
         if (!reloading || CumulativeSize is null)
         {
             return;
         }
 
-        if (!AutoupdateCumulativeSize)
-        {
-            CumulativeSizeStale = true;
-            return;
-        }
-
-        try
-        {
-            CumulativeSize = DirectorySize.Measure(_fileSystem, Path, cancellationToken);
-            CumulativeSizeStale = false;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            // The listing is still worth showing; the figure just cannot be refreshed.
-            CumulativeSizeStale = true;
-        }
+        // Nothing measured means nothing was asked for, or the tree could not be read. The
+        // listing is still worth showing either way; the figure is just not to be trusted.
+        CumulativeSize = measured ?? CumulativeSize;
+        CumulativeSizeStale = measured is null;
     }
 
     /// <summary>The directory's modification time when the current listing was taken.</summary>
@@ -304,13 +322,20 @@ public sealed class DirectoryNode : FsNode
     /// thousand entries that would cost far more than the staleness it prevents. A flattened
     /// listing is refreshed by <c>:reload_cwd</c> instead.
     /// </para>
+    /// <para>
+    /// With a <see cref="DirectoryCache.Reader"/> this never waits long for a disk. The scan goes
+    /// on elsewhere, the listing already on screen stays there until it is done, and a later call
+    /// — the next frame's — puts the new one in place. A directory with no listing yet stays not
+    /// <see cref="IsLoaded"/> meanwhile.
+    /// </para>
     /// </remarks>
     public bool LoadIfOutdated(CancellationToken cancellationToken = default)
     {
-        if (!IsLoaded)
+        BackgroundReader? reader = _cache?.Reader;
+
+        if (!IsLoaded || _pendingScan is not null)
         {
-            Load(cancellationToken);
-            return true;
+            return LoadThrough(reader, cancellationToken);
         }
 
         if (IsFlat)
@@ -340,8 +365,51 @@ public sealed class DirectoryNode : FsNode
             return false;
         }
 
-        Load(cancellationToken);
+        return LoadThrough(reader, cancellationToken);
+    }
+
+    /// <summary>A scan on its way from another thread, when one is.</summary>
+    private BackgroundRead<Scan>? _pendingScan;
+
+    /// <summary>Loads by way of the reader when there is one, and on the spot when not.</summary>
+    /// <returns><see langword="true"/> when the listing was replaced.</returns>
+    private bool LoadThrough(BackgroundReader? reader, CancellationToken cancellationToken)
+    {
+        if (reader is null)
+        {
+            Load(cancellationToken);
+            return true;
+        }
+
+        if (_cache is { Frozen: true } && IsLoaded)
+        {
+            DropPendingScan();
+            return false;
+        }
+
+        // An abandoned one was given up on because nobody was looking. Somebody is now.
+        if (_pendingScan is null or { IsAbandoned: true })
+        {
+            Func<CancellationToken, Scan> scan = PrepareScan();
+            _pendingScan = reader.Start(ReadLane.Listing, scan);
+        }
+
+        if (!reader.Await(_pendingScan))
+        {
+            return false;
+        }
+
+        Scan finished = _pendingScan.Result;
+        _pendingScan = null;
+        Adopt(finished);
+
         return true;
+    }
+
+    private void DropPendingScan()
+    {
+        _pendingScan?.Abandon();
+        _pendingScan = null;
     }
 
     /// <summary>How long a re-read of the visible entries' metadata is reused.</summary>
@@ -457,6 +525,8 @@ public sealed class DirectoryNode : FsNode
     {
         _counted = false;
         _shallowCount = null;
+        _pendingCount?.Abandon();
+        _pendingCount = null;
     }
 
     /// <summary>The ordering applied to the listing.</summary>
@@ -493,7 +563,80 @@ public sealed class DirectoryNode : FsNode
             return;
         }
 
-        // Taken before the scan, because the scan is what makes this a *re*load.
+        // Whatever is still on its way was asked for before this and would only undo it.
+        DropPendingScan();
+        Adopt(PrepareScan()(cancellationToken));
+    }
+
+    /// <summary>What reading a directory found, before any of it is put to use.</summary>
+    /// <param name="Entries">Each entry, and the directory it was found in.</param>
+    /// <param name="Error">Why the directory could not be read, if it could not.</param>
+    /// <param name="ModifyTime">The directory's modification time as the scan began.</param>
+    /// <param name="CumulativeSize">The size of the whole tree, when that was asked for.</param>
+    private sealed record Scan(
+        IReadOnlyList<(Canger.Core.FileSystem.DirectoryEntry Entry, string Parent)> Entries,
+        string? Error, DateTimeOffset? ModifyTime, long? CumulativeSize);
+
+    /// <summary>
+    /// Settles what a scan has to read, and returns the reading of it.
+    /// </summary>
+    /// <remarks>
+    /// Two steps, because the second may run on another thread. It holds copies of everything it
+    /// needs and never the node itself, which belongs to the interface.
+    /// </remarks>
+    private Func<CancellationToken, Scan> PrepareScan()
+    {
+        IFileSystem fileSystem = _fileSystem;
+        string path = Path;
+        int levels = FlatLevel;
+        bool measure = IsLoaded && CumulativeSize is not null && AutoupdateCumulativeSize;
+
+        return cancellationToken => Read(fileSystem, path, levels, measure, cancellationToken);
+    }
+
+    /// <summary>Reads a directory. Touches no node, so it is safe on any thread.</summary>
+    private static Scan Read(IFileSystem fileSystem, string path, int levels, bool measure,
+                             CancellationToken cancellationToken)
+    {
+        // Taken before the entries are read. Something added while they are being read makes the
+        // directory newer than this, so the next look finds the listing outdated and reads it
+        // again; taken afterwards, the addition would already be accounted for and never seen.
+        DateTimeOffset? modified =
+            fileSystem.GetStatus(path, followSymbolicLinks: true)?.ModifyTime;
+
+        List<(Canger.Core.FileSystem.DirectoryEntry, string)> found = [];
+        string? error = null;
+
+        try
+        {
+            ReadInto(found, fileSystem, path, levels, cancellationToken);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            error = e.Message;
+        }
+
+        long? cumulative = null;
+
+        if (measure)
+        {
+            try
+            {
+                cumulative = DirectorySize.Measure(fileSystem, path, cancellationToken);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Left unmeasured, which marks the figure doubtful rather than losing it.
+            }
+        }
+
+        return new Scan(found, error, modified, cumulative);
+    }
+
+    /// <summary>Makes what a scan found the listing.</summary>
+    private void Adopt(Scan scan)
+    {
+        // Asked before the listing is replaced, because that is what makes this a *re*load.
         bool reloading = IsLoaded;
 
         // Only when there is a listing to read them from. After `Unload` there is not, and the
@@ -505,28 +648,16 @@ public sealed class DirectoryNode : FsNode
         }
 
         _allEntries.Clear();
-        LoadError = null;
 
-        try
+        // Outside flat mode a name is its own display path; in it, the path from here is.
+        string? relativeToPath = IsFlat ? Path : null;
+
+        foreach ((Canger.Core.FileSystem.DirectoryEntry entry, string parent) in scan.Entries)
         {
-            if (IsFlat)
-            {
-                ScanFlattened(Path, FlatLevel, cancellationToken);
-            }
-            else
-            {
-                ScanInto(Path, relativeToPath: null, cancellationToken);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            LoadError = e.Message;
+            _allEntries.Add(Create(entry, parent, relativeToPath));
         }
 
+        LoadError = scan.Error;
         IsLoaded = true;
         LastLoaded = DateTimeOffset.UtcNow;
 
@@ -534,12 +665,11 @@ public sealed class DirectoryNode : FsNode
         // it is what the status line asks for on every frame.
         DiskUsage = _allEntries.Where(e => !e.IsDirectory).Sum(e => e.Size ?? 0);
 
-        // The directory's own modification time as it was when this listing was taken. Anything
-        // added or removed since bumps it, which is how the listing notices a change it did not
-        // make itself.
-        _loadedMtime = _fileSystem.GetStatus(Path, followSymbolicLinks: true)?.ModifyTime;
+        // Anything added or removed since bumps the directory's own time, which is how the
+        // listing notices a change it did not make itself.
+        _loadedMtime = scan.ModifyTime;
 
-        UpdateCumulativeSizeAfterReload(reloading, cancellationToken);
+        UpdateCumulativeSizeAfterReload(reloading, scan.CumulativeSize);
 
         RestoreMarks();
         ApplySort();
@@ -608,6 +738,8 @@ public sealed class DirectoryNode : FsNode
         {
             return false;
         }
+
+        DropPendingScan();
 
         // Before the entries go: this reads them, and it is what puts the marks back on reload.
         RememberMarks();
@@ -743,21 +875,20 @@ public sealed class DirectoryNode : FsNode
         return false;
     }
 
-    /// <summary>Scans one directory level, adding its entries to the listing.</summary>
-    private void ScanInto(string path, string? relativeToPath, CancellationToken cancellationToken)
-    {
-        foreach (Canger.Core.FileSystem.DirectoryEntry entry in
-                 _fileSystem.ListDirectory(path, cancellationToken))
-        {
-            _allEntries.Add(Create(entry, path, relativeToPath));
-        }
-    }
-
-    /// <summary>Scans a directory and, up to the given depth, everything beneath it.</summary>
-    private void ScanFlattened(string path, int remainingLevels, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads a directory's entries and, down to the given depth, those beneath it.
+    /// </summary>
+    /// <param name="found">Where to put them.</param>
+    /// <param name="fileSystem">What to read from.</param>
+    /// <param name="root">The directory.</param>
+    /// <param name="levels">How many levels to fold in; negative for all of them.</param>
+    /// <param name="cancellationToken">Abandons the read.</param>
+    private static void ReadInto(
+        List<(Canger.Core.FileSystem.DirectoryEntry, string)> found, IFileSystem fileSystem,
+        string root, int levels, CancellationToken cancellationToken)
     {
         Queue<(string Path, int Depth)> pending = new();
-        pending.Enqueue((path, 0));
+        pending.Enqueue((root, 0));
 
         while (pending.Count > 0)
         {
@@ -766,9 +897,10 @@ public sealed class DirectoryNode : FsNode
             IReadOnlyList<Canger.Core.FileSystem.DirectoryEntry> entries;
             try
             {
-                entries = _fileSystem.ListDirectory(current, cancellationToken);
+                entries = fileSystem.ListDirectory(current, cancellationToken);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch (Exception e) when (levels != 0
+                                      && e is IOException or UnauthorizedAccessException)
             {
                 // An unreadable subdirectory should not abandon the whole flattened listing.
                 continue;
@@ -776,27 +908,27 @@ public sealed class DirectoryNode : FsNode
 
             foreach (Canger.Core.FileSystem.DirectoryEntry entry in entries)
             {
-                FsNode node = Create(entry, current, relativeToPath: Path);
-                _allEntries.Add(node);
+                found.Add((entry, current));
 
                 // A level of 1 means "fold in one level below this directory", so the scan
                 // descends while the depth reached is still under the requested level.
-                bool canDescend = remainingLevels < 0 || depth < remainingLevels;
-                if (node.IsDirectory && canDescend)
+                if (entry.IsDirectory && (levels < 0 || depth < levels))
                 {
-                    pending.Enqueue((node.Path, depth + 1));
+                    pending.Enqueue((Join(current, entry.Name), depth + 1));
                 }
             }
         }
     }
 
+    /// <summary>The path of an entry in a directory.</summary>
+    private static string Join(string parent, string name) =>
+        parent == "/" ? "/" + name : parent + "/" + name;
+
     /// <summary>Builds the right kind of node for a scanned entry.</summary>
     private FsNode Create(Canger.Core.FileSystem.DirectoryEntry entry, string parentPath,
                           string? relativeToPath)
     {
-        string path = parentPath == "/"
-            ? "/" + entry.Name
-            : parentPath + "/" + entry.Name;
+        string path = Join(parentPath, entry.Name);
 
         FileStatus? status = entry.TargetStatus ?? (entry.IsSymbolicLink ? null : entry.LinkStatus);
 
