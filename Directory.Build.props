@@ -60,7 +60,7 @@
 
     <Authors>Canger contributors</Authors>
     <Product>Canger</Product>
-    <Version>0.9.9</Version>
+    <Version>0.9.10</Version>
   </PropertyGroup>
 
   <ItemGroup>

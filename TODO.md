@@ -40,13 +40,15 @@ skips the scan.
 Entering a folder not read before takes as long as the disk needs (3.4 s here), with the keys
 working meanwhile.
 
-**Controls.** Nineteen mutations, all caught, one of them by hanging the run. Two tests were too weak at
-first and were rewritten. The checks for both settings, and for keys during a load, were also run
-on screen against 0.9.9, where they fail.
+**Controls.** Nineteen mutations, all caught, one of them by hanging the run. Two tests were too
+weak at first and were rewritten. The checks for both settings, and for keys during a load, were
+also run on screen against 0.9.9, where they fail.
 
 **Left as it was.** Reloading on purpose (`R`, `:reload_cwd`) and commands that act on a
-repository still wait for the disk. Tried by the user on the reported disk, within three minutes of
-plugging it in: no freeze.
+repository still wait for the disk.
+
+**Tried on the reported disk** by the user, within three minutes of plugging it in: no freeze.
+Released in 0.9.10.
 
 ## The screen settles itself after another program has had the terminal
 
