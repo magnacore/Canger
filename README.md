@@ -33,9 +33,9 @@ Canger is usable day to day, and is used that way. Every subsystem of ranger has
 | View modes | miller, multipane |
 | VCS backends | git, hg, svn, bzr |
 | Image backends | kitty, ueberzug (ranger's other five not yet ported) |
-| Tests | 2253 |
+| Tests | 2314 |
 
-Twelve things go deliberately beyond ranger:
+Fourteen things go deliberately beyond ranger:
 
 - **Reflink copies.** On btrfs, XFS and bcachefs a same-filesystem copy is a copy-on-write clone
   (`ioctl(FICLONE)`), which is instant and costs no extra space. Failing that it tries
@@ -129,6 +129,13 @@ Twelve things go deliberately beyond ranger:
   session. Ranger breaks the same way and leaves you to press `<C-l>`; for ten seconds after a
   program hands the terminal back, Canger writes its frames in full and looks often enough to
   repair the screen without anything being typed.
+- **A slow disk does not freeze it.** Ranger reads folders on the thread that handles keys, so a
+  disk that is slow to answer stops everything. A large ext4 disk is slow for the first minutes
+  after mounting, while the kernel scans its free-space maps, and that could freeze either program
+  for the better part of a minute. Canger reads folders, entry counts and repositories in the
+  background: a folder not read yet shows `...`, keys keep working, and folders the cursor has
+  passed over are not read at all. On a fast disk nothing looks different. Reloading a folder with
+  `R` still waits for the disk.
 
 Releases carry a `.deb`, an AppImage and two tarballs:
 <https://github.com/magnacore/Canger/releases>. There is no apt repository, so the `.deb` is
@@ -516,7 +523,8 @@ src/
   Canger.App/       entry point, command-line parsing, composition root
 tests/              one test project per source project, plus Canger.TestSupport
 config/             the shipped cc.conf, rifle.conf, scope.sh, commands.cs
-tools/              code generators, and `screen.py` for driving Canger in a real terminal
+tools/              code generators, `screen.py` for driving Canger in a real terminal, and
+                    `latency.py` for timing it on a simulated slow disk
 doc/                the icon; the man page is generated, never stored
 artifacts/          a real user's ported configuration, compiled by the tests as a fixture
 ```
@@ -532,6 +540,11 @@ is documented, with the five ways it will mislead you, in `.claude/skills/pty-ve
 `.claude/skills/ranger-parity-check` records the other method that keeps paying: settle a "does
 this match ranger?" question by running ranger's own class and Canger's over the same input and
 diffing, rather than by reading either source.
+
+A slow disk cannot be noticed on a fast one either. `tools/latency.py` runs Canger on a simulated
+disk where every first read costs 80 ms, times a few keys, and lists any slow read made on the
+thread that handles them. There should be none. It needs `gcc`, and `.claude/skills/slow-disk`
+explains it.
 
 ### The reference implementation
 
@@ -550,6 +563,8 @@ A fresh clone tests green with **five skips**, all expected, for three reasons:
   clone above enables it;
 * two exercise reflink copies and skip on a filesystem that has no `FICLONE`. They run on btrfs,
   XFS and bcachefs; if your temporary directory is `tmpfs`, they will not.
+
+Tests that need a tool you do not have, such as `hg`, `svn`, `bzr` or `mpv`, skip as well and name it.
 
 A skip predicated on a path is a test that deletes itself when the path moves, which has already
 happened once here — if you move a fixture, check the skip count.

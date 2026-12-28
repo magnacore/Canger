@@ -215,13 +215,6 @@ public sealed class Browser : IFileManager, IDisposable
         registry.Register(new FileInfoLinemode(_describer));
         Linemodes = new LinemodeSelector(registry, Tags, Metadata);
 
-        // Only built when asked for: the worker thread and the repository walk are pure cost in
-        // a session that never looks at a repository.
-        if (settings.VcsAware)
-        {
-            Vcs = new VcsService(RequestRedraw);
-            ApplyVcsBackendSettings(settings);
-        }
         Runner = runner ?? throw new ArgumentNullException(nameof(runner));
 
         // Every file opened through rifle runs a program without coming back through this class,
@@ -281,6 +274,10 @@ public sealed class Browser : IFileManager, IDisposable
         _bookmarkWindow = new BookmarkWindow(colorScheme) { IsVisible = false };
         _taskViewKeys = new KeyBuffer(keyMaps.TaskView);
         _deviceKeys = new KeyBuffer(keyMaps.Devices);
+
+        // Before the first tab, which enters its directory as it is made. From here on nothing
+        // that draws waits long for a disk.
+        cache.Reader = new BackgroundReader(RequestRedraw);
 
         _tabs = new Dictionary<int, Tab>
         {
@@ -546,7 +543,16 @@ public sealed class Browser : IFileManager, IDisposable
     public MetadataManager Metadata { get; }
 
     /// <inheritdoc />
-    public VcsService? Vcs { get; }
+    /// <remarks>
+    /// Asked of the setting every time, which is what lets <c>:set vcs_aware</c> take effect in a
+    /// running session and <c>setlocal</c> switch it off for one directory. Only built when first
+    /// wanted: its threads and its searching are pure cost in a session that never looks at a
+    /// repository. Kept when switched off again, so moving between a directory with it and one
+    /// without does not start over each time.
+    /// </remarks>
+    public VcsService? Vcs => Settings.VcsAware ? _vcs ??= CreateVcsService() : null;
+
+    private VcsService? _vcs;
 
     /// <inheritdoc />
     public IReadOnlyList<string> CopyBuffer { get; private set; } = [];
@@ -802,7 +808,13 @@ public sealed class Browser : IFileManager, IDisposable
         if (directory is not null &&
             !string.Equals(directory, CurrentTab.Path, StringComparison.Ordinal))
         {
-            CurrentTab.Enter(directory);
+            CurrentTab.Enter(directory, select: path);
+
+            // Nothing to look in yet. The cursor goes there when there is.
+            if (!CurrentTab.Current.IsLoaded)
+            {
+                return true;
+            }
         }
 
         FsNode? target = CurrentTab.Current.Entries.FirstOrDefault(
@@ -943,7 +955,12 @@ public sealed class Browser : IFileManager, IDisposable
     /// <inheritdoc />
     public void ReloadCurrentDirectory()
     {
-        CurrentTab.Current.Load();
+        // One that is still being read for the first time is as fresh as it could be made.
+        if (CurrentTab.Current.IsLoaded)
+        {
+            CurrentTab.Current.Load();
+        }
+
         ApplySettingsToDirectory();
     }
 
@@ -972,7 +989,11 @@ public sealed class Browser : IFileManager, IDisposable
         foreach (DirectoryNode directory in
                  VisibleDirectories(CurrentTab, Tabs, Settings.Viewmode))
         {
-            directory.Load();
+            // Not one that has yet to be read at all: drawing it does that, without waiting.
+            if (directory.IsLoaded)
+            {
+                directory.Load();
+            }
         }
 
         ApplySettingsToDirectory();
@@ -1369,7 +1390,8 @@ public sealed class Browser : IFileManager, IDisposable
     {
         SaveConsoleHistory();
         _describer.Dispose();
-        Vcs?.Dispose();
+        _vcs?.Dispose();
+        Directories.Reader?.Dispose();
     }
 
     /// <summary>
@@ -1386,12 +1408,13 @@ public sealed class Browser : IFileManager, IDisposable
     /// <c>local</c> and <c>enabled</c> both mean the backend is used; ranger distinguishes them
     /// only for whether remote status is fetched, which Canger never does synchronously anyway.
     /// </remarks>
-    private void ApplyVcsBackendSettings(CangerSettings settings)
+    private VcsService CreateVcsService()
     {
-        if (Vcs is not { } service)
+        VcsService service = new(RequestRedraw)
         {
-            return;
-        }
+            BeforeLookup = Directories.Reader is { } reader ? reader.YieldToListings : null,
+        };
+        CangerSettings settings = Settings;
 
         service.EnabledBackends.Clear();
 
@@ -1408,6 +1431,8 @@ public sealed class Browser : IFileManager, IDisposable
                 service.EnabledBackends.Add(name);
             }
         }
+
+        return service;
     }
 
     /// <summary>Runs until the user quits.</summary>
@@ -2285,7 +2310,7 @@ public sealed class Browser : IFileManager, IDisposable
             ? directory.Path
             : tab.Path;
 
-        return vcs.RepositoryFor(path);
+        return vcs.Lookup(path);
     }
 
     /// <summary>What version control makes of the entry under the cursor.</summary>
@@ -2310,10 +2335,10 @@ public sealed class Browser : IFileManager, IDisposable
 
         VcsRepository? source =
             entry.IsDirectory &&
-            vcs.RepositoryFor(entry.Path) is { IsLoaded: true } own &&
+            vcs.Known(entry.Path) is { IsLoaded: true } own &&
             string.Equals(own.Root, entry.Path, StringComparison.Ordinal)
                 ? own
-                : vcs.RepositoryFor(tab.Path);
+                : vcs.Lookup(tab.Path);
 
         return source is { IsLoaded: true } repository
             ? repository.StatusOf(entry.Path, entry.IsDirectory)
@@ -2598,51 +2623,8 @@ public sealed class Browser : IFileManager, IDisposable
         _shownImage = wanted;
     }
 
-    /// <summary>Asks for the status of any repository shown as a row in the current listing.</summary>
-    /// <remarks>
-    /// <para>
-    /// Only the current directory's repository was ever refreshed, and a repository is only drawn
-    /// once it has been. So a listing of project directories — the one place a per-row remote
-    /// mark is worth anything — showed nothing at all: each repository was found, none was loaded,
-    /// and every marker came back empty.
-    /// </para>
-    /// <para>
-    /// Cheap after the first pass: <c>RepositoryFor</c> caches by directory, and <c>Request</c>
-    /// only queues a repository that has gone stale, on a worker. The first pass costs one walk
-    /// up the tree per subdirectory, which is what <c>vcs_aware</c> is asking for.
-    /// </para>
-    /// </remarks>
-    private void RequestVcsForListedRepositories()
-    {
-        if (Vcs is not { } vcs)
-        {
-            return;
-        }
-
-        // Once per listing, not once per frame. Asking is a dictionary lookup per subdirectory,
-        // which is nothing on its own and is a few thousand of them a second in a directory of
-        // repositories. The revision changes whenever the listing is rebuilt, which is exactly
-        // when the answer could differ.
-        DirectoryNode directory = CurrentTab.Current;
-
-        if (_vcsRequestedFor == (directory.Path, directory.Revision))
-        {
-            return;
-        }
-
-        _vcsRequestedFor = (directory.Path, directory.Revision);
-
-        foreach (FsNode entry in directory.Entries)
-        {
-            if (entry.IsDirectory)
-            {
-                vcs.Request(entry.Path);
-            }
-        }
-    }
-
-    /// <summary>The listing whose subdirectories have already been asked about.</summary>
-    private (string Path, int Revision)? _vcsRequestedFor;
+    /// <summary>Which of the rows on screen have had their repositories asked about.</summary>
+    private readonly ListedRepositories _listedRepositories = new();
 
     /// <summary>The region the columns occupy, between the two bars.</summary>
     /// <remarks>
@@ -2693,6 +2675,10 @@ public sealed class Browser : IFileManager, IDisposable
         RefreshSharedCopyBuffer();
         _screen.Clear();
 
+        Directories.Reader?.BeginFrame();
+        CurrentTab.Current.LoadIfOutdated();
+        CurrentTab.Settle();
+
         _titleBar.Layout(new Rect(0, 0, _screen.Width, 1));
         _titleBar.Tab = CurrentTab;
         _titleBar.TildeInTitlebar = Settings.TildeInTitlebar;
@@ -2720,7 +2706,7 @@ public sealed class Browser : IFileManager, IDisposable
         _titleBar.Ellipsis = Settings.UnicodeEllipsis ? "…" : "~";
 
         // Read from whatever the last refresh produced; nothing here waits on the repository.
-        VcsRepository? repository = Vcs?.RepositoryFor(CurrentTab.Path);
+        VcsRepository? repository = Vcs?.Lookup(CurrentTab.Path);
         _titleBar.Branch = repository is { IsLoaded: true } ? repository.Branch : null;
         _titleBar.RemoteMarker = repository?.RemoteStatus switch
         {
@@ -2750,7 +2736,6 @@ public sealed class Browser : IFileManager, IDisposable
         _view.CollapsePreview = Settings.CollapsePreview;
         Directories.Frozen = Settings.FreezeFiles;
         Vcs?.Request(CurrentTab.Path);
-        RequestVcsForListedRepositories();
         Linemodes.BinaryPrefix = Settings.BinarySizePrefix;
         Linemodes.CountFiles = Settings.AutomaticallyCountFiles;
         Linemodes.ExactBytes = Settings.SizeInBytes;
@@ -2777,6 +2762,7 @@ public sealed class Browser : IFileManager, IDisposable
         _view.PreviewProvider = Settings.PreviewFiles || Settings.PreviewDirectories
             ? Previews
             : null;
+        _view.PreviewDirectories = Settings.PreviewDirectories;
         _view.WrapPreviews = Settings.WrapPlaintextPreviews;
         _view.ClearPendingImage();
 
@@ -2800,6 +2786,16 @@ public sealed class Browser : IFileManager, IDisposable
                 {
                     Volatile.Write(ref _needsRedraw, true);
                 }
+            }
+
+            // After drawing, because which rows are on screen is settled by drawing them.
+            BrowserColumn? main = Settings.Viewmode is "multipane"
+                ? _multipaneView.MainColumn
+                : _view.MainColumn;
+
+            if (Vcs is { } vcs && main is not null)
+            {
+                _listedRepositories.Request(vcs, main);
             }
         }
 
@@ -2928,6 +2924,8 @@ public sealed class Browser : IFileManager, IDisposable
             _statusBar.FreeBytes = FreeSpace();
             _statusBar.Render(_screen);
         }
+
+        Directories.Reader?.EndFrame();
 
         StringBuilder output = new();
 

@@ -22,6 +22,9 @@ public sealed class MultipaneView(IColorScheme colorScheme)
 {
     private readonly List<BrowserColumn> _panes = [];
 
+    /// <summary>The pane showing the current tab, once a frame has been drawn.</summary>
+    public BrowserColumn? MainColumn { get; private set; }
+
     /// <summary>How many rows to keep visible above and below each pane's cursor.</summary>
     public int ScrollOffset { get; set; } = 8;
 
@@ -123,6 +126,12 @@ public sealed class MultipaneView(IColorScheme colorScheme)
             // Every pane, every frame: `LoadIfOutdated` handles the not-yet-loaded case itself,
             // and costs one statx when the listing is already current.
             tab.Current.LoadIfOutdated();
+            tab.Settle();
+
+            if (numbers[i] == currentTabNumber)
+            {
+                MainColumn = pane;
+            }
 
             pane.Directory = tab.Current;
             pane.Render(screen);

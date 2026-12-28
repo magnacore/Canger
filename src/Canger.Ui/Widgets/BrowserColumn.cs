@@ -144,7 +144,8 @@ public sealed class BrowserColumn(IColorScheme colorScheme) : Widget
         // own right. When something is, every row keeps two blank columns for the marks even
         // where it has none, so the sizes stay in one column instead of stepping left and right
         // down the listing. Ranger reserves them the same way, by appending spaces
-        // (`gui/widgets/browsercolumn.py:504-513`, `has_vcschild`).
+        // (`gui/widgets/browsercolumn.py:504-513`, `has_vcschild`). Only what is already known:
+        // finding out is a disk read per subdirectory, and is asked for elsewhere.
         _hasRepositoryChild = Vcs is not null &&
                               directory.Entries.Any(e => e.IsDirectory && IsRepositoryRoot(e));
 
@@ -405,7 +406,7 @@ public sealed class BrowserColumn(IColorScheme colorScheme) : Widget
     /// <returns>Whether a repository starts here.</returns>
     private bool IsRepositoryRoot(FsNode entry) =>
         entry.IsDirectory &&
-        Vcs?.RepositoryFor(entry.Path) is { IsLoaded: true } repository &&
+        Vcs?.Known(entry.Path) is { IsLoaded: true } repository &&
         string.Equals(repository.Root, entry.Path, StringComparison.Ordinal);
 
     /// <summary>The remote mark for an entry, when the entry is a repository in its own right.</summary>
@@ -422,7 +423,7 @@ public sealed class BrowserColumn(IColorScheme colorScheme) : Widget
             return null;
         }
 
-        return RemoteMarkerFor(Vcs!.RepositoryFor(entry.Path)!.RemoteStatus);
+        return RemoteMarkerFor(Vcs!.Known(entry.Path)!.RemoteStatus);
     }
 
     /// <summary>The single character standing for an entry's version-control status.</summary>
@@ -437,8 +438,8 @@ public sealed class BrowserColumn(IColorScheme colorScheme) : Widget
         // by `init_root`/`update_root` (`ext/vcs/vcs.py:246-268`), which is why a project
         // directory reads `⌂?` — no remote, and something untracked inside.
         VcsRepository? source = IsRepositoryRoot(entry)
-            ? Vcs?.RepositoryFor(entry.Path)
-            : Vcs?.RepositoryFor(Directory?.Path ?? entry.Path);
+            ? Vcs?.Known(entry.Path)
+            : Vcs?.Lookup(Directory?.Path ?? entry.Path);
 
         if (source is not { IsLoaded: true } repository)
         {

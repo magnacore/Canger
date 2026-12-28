@@ -128,6 +128,8 @@ public sealed class StatusBarRepositoryTests : IDisposable
     {
         Directory.CreateDirectory(Path.Join(_root, "plain"));
 
+        // Settled first: until somebody has looked, the answer is null for everything.
+        Assert.Null(_vcs.RepositoryFor(Path.Join(_root, "plain")));
         Assert.Null(Browser.VcsForStatusBar(_vcs, TabPointingAt(_root, "plain")));
     }
 
